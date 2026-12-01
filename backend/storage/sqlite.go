@@ -24,19 +24,24 @@ var ErrNotFound = errors.New("photo not found")
 // ErrEventNotFound is returned when a room code does not match any event.
 var ErrEventNotFound = errors.New("event not found")
 
-// Photo represents a single uploaded graduation memory.
+// Photo represents a single uploaded memory: a still image or a short video.
 type Photo struct {
-	ID          string    `json:"id"`
-	EventID     string    `json:"eventId"`
-	ObjectKey   string    `json:"-"`
-	ContentType string    `json:"contentType"`
-	Nickname    string    `json:"nickname"`
-	Caption     string    `json:"caption"`
-	DeviceID    string    `json:"deviceId,omitempty"`
-	IPAddress   string    `json:"-"`
-	Hidden      bool      `json:"hidden,omitempty"`
-	ImageURL    string    `json:"imageUrl"`
-	CreatedAt   time.Time `json:"createdAt"`
+	ID          string `json:"id"`
+	EventID     string `json:"eventId"`
+	ObjectKey   string `json:"-"`
+	ContentType string `json:"contentType"`
+	// MediaType is "image" or "video", derived from ContentType.
+	MediaType string `json:"mediaType"`
+	// PosterKey is the still frame stored next to a video (empty for images, or when the phone sent none).
+	PosterKey string    `json:"-"`
+	PosterURL string    `json:"posterUrl,omitempty"`
+	Nickname  string    `json:"nickname"`
+	Caption   string    `json:"caption"`
+	DeviceID  string    `json:"deviceId,omitempty"`
+	IPAddress string    `json:"-"`
+	Hidden    bool      `json:"hidden,omitempty"`
+	ImageURL  string    `json:"imageUrl"`
+	CreatedAt time.Time `json:"createdAt"`
 }
 
 // Event is one photo wall. Its ID is the 6-character room code used in URLs (/k7p2qx, /k7p2qx/wall).
@@ -175,6 +180,16 @@ func (s *SQLiteStore) migrate() error {
 	if !hasEventID {
 		if _, err := s.db.Exec(`ALTER TABLE photos ADD COLUMN event_id TEXT NOT NULL DEFAULT ''`); err != nil {
 			return fmt.Errorf("add photos.event_id: %w", err)
+		}
+	}
+
+	hasPosterKey, err := s.columnExists("photos", "poster_key")
+	if err != nil {
+		return err
+	}
+	if !hasPosterKey {
+		if _, err := s.db.Exec(`ALTER TABLE photos ADD COLUMN poster_key TEXT NOT NULL DEFAULT ''`); err != nil {
+			return fmt.Errorf("add photos.poster_key: %w", err)
 		}
 	}
 
@@ -430,7 +445,7 @@ func (s *SQLiteStore) DeleteEvent(id string) ([]Photo, error) {
 // Photos
 // ---------------------------------------------------------------------------
 
-const photoColumns = `id, event_id, object_key, content_type, nickname, caption, device_id, ip_address, hidden, created_at`
+const photoColumns = `id, event_id, object_key, content_type, nickname, caption, device_id, ip_address, hidden, created_at, poster_key`
 
 // InsertPhoto saves a new photo record in SQLite. p.EventID must be set.
 func (s *SQLiteStore) InsertPhoto(p Photo) (Photo, error) {
@@ -440,12 +455,12 @@ func (s *SQLiteStore) InsertPhoto(p Photo) (Photo, error) {
 	if p.CreatedAt.IsZero() {
 		p.CreatedAt = time.Now().UTC()
 	}
-	p.ImageURL = fmt.Sprintf("/api/photos/%s/image", p.ID)
+	fillURLs(&p)
 
 	_, err := s.db.Exec(
-		`INSERT INTO photos (`+photoColumns+`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		`INSERT INTO photos (`+photoColumns+`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		p.ID, p.EventID, p.ObjectKey, p.ContentType, p.Nickname, p.Caption, p.DeviceID, p.IPAddress, boolInt(p.Hidden),
-		p.CreatedAt.UTC().Format(time.RFC3339Nano),
+		p.CreatedAt.UTC().Format(time.RFC3339Nano), p.PosterKey,
 	)
 	if err != nil {
 		return Photo{}, fmt.Errorf("insert photo: %w", err)
@@ -584,7 +599,7 @@ func scanPhotoRow(scanner rowScanner) (Photo, error) {
 		hiddenInt int
 		created   string
 	)
-	err := scanner.Scan(&p.ID, &p.EventID, &p.ObjectKey, &p.ContentType, &p.Nickname, &p.Caption, &p.DeviceID, &p.IPAddress, &hiddenInt, &created)
+	err := scanner.Scan(&p.ID, &p.EventID, &p.ObjectKey, &p.ContentType, &p.Nickname, &p.Caption, &p.DeviceID, &p.IPAddress, &hiddenInt, &created, &p.PosterKey)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return Photo{}, ErrNotFound
@@ -592,9 +607,27 @@ func scanPhotoRow(scanner rowScanner) (Photo, error) {
 		return Photo{}, err
 	}
 	p.Hidden = hiddenInt != 0
-	p.ImageURL = fmt.Sprintf("/api/photos/%s/image", p.ID)
 	p.CreatedAt = parseTime(created)
+	fillURLs(&p)
 	return p, nil
+}
+
+// IsVideoType reports whether a stored content type is a video.
+func IsVideoType(contentType string) bool {
+	return strings.HasPrefix(contentType, "video/")
+}
+
+// fillURLs sets the derived fields clients use to render a photo or video.
+func fillURLs(p *Photo) {
+	p.ImageURL = fmt.Sprintf("/api/photos/%s/image", p.ID)
+	p.MediaType = "image"
+	if IsVideoType(p.ContentType) {
+		p.MediaType = "video"
+	}
+	p.PosterURL = ""
+	if p.PosterKey != "" {
+		p.PosterURL = fmt.Sprintf("/api/photos/%s/poster", p.ID)
+	}
 }
 
 func parseTime(s string) time.Time {

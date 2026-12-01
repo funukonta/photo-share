@@ -13,10 +13,11 @@ import (
 	"github.com/photo-share/backend/config"
 )
 
-// PhotoObjectStore abstracts photo binary storage (MinIO in production, in-memory for tests).
+// PhotoObjectStore abstracts photo and video binary storage (MinIO, local disk, or in-memory for tests).
+// GetPhoto returns a seekable reader so videos can be served with HTTP range requests.
 type PhotoObjectStore interface {
 	UploadPhoto(ctx context.Context, objectKey string, reader io.Reader, size int64, contentType string) error
-	GetPhoto(ctx context.Context, objectKey string) (io.ReadCloser, string, error)
+	GetPhoto(ctx context.Context, objectKey string) (io.ReadSeekCloser, string, error)
 	DeletePhoto(ctx context.Context, objectKey string) error
 }
 
@@ -65,7 +66,7 @@ func (m *MinioStore) EnsureBucket(ctx context.Context) error {
 	return nil
 }
 
-// UploadPhoto streams an image into the MinIO bucket.
+// UploadPhoto streams a photo or video into the MinIO bucket.
 func (m *MinioStore) UploadPhoto(ctx context.Context, objectKey string, reader io.Reader, size int64, contentType string) error {
 	if contentType == "" {
 		contentType = "image/jpeg"
@@ -80,7 +81,7 @@ func (m *MinioStore) UploadPhoto(ctx context.Context, objectKey string, reader i
 }
 
 // GetPhoto retrieves an object stream and its content type from MinIO.
-func (m *MinioStore) GetPhoto(ctx context.Context, objectKey string) (io.ReadCloser, string, error) {
+func (m *MinioStore) GetPhoto(ctx context.Context, objectKey string) (io.ReadSeekCloser, string, error) {
 	obj, err := m.client.GetObject(ctx, m.bucket, objectKey, minio.GetObjectOptions{})
 	if err != nil {
 		return nil, "", fmt.Errorf("get object %q: %w", objectKey, err)
@@ -140,14 +141,18 @@ func (m *MemoryObjectStore) UploadPhoto(_ context.Context, objectKey string, rea
 	return nil
 }
 
-func (m *MemoryObjectStore) GetPhoto(_ context.Context, objectKey string) (io.ReadCloser, string, error) {
+type nopSeekCloser struct{ *bytes.Reader }
+
+func (nopSeekCloser) Close() error { return nil }
+
+func (m *MemoryObjectStore) GetPhoto(_ context.Context, objectKey string) (io.ReadSeekCloser, string, error) {
 	m.mu.RLock()
 	obj, ok := m.objects[objectKey]
 	m.mu.RUnlock()
 	if !ok {
 		return nil, "", fmt.Errorf("object %q not found", objectKey)
 	}
-	return io.NopCloser(bytes.NewReader(obj.data)), obj.contentType, nil
+	return nopSeekCloser{bytes.NewReader(obj.data)}, obj.contentType, nil
 }
 
 func (m *MemoryObjectStore) DeletePhoto(_ context.Context, objectKey string) error {

@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"log"
 	"net/http"
 	"strconv"
 	"strings"
@@ -306,10 +305,8 @@ func (a *API) handleAdminDeletePhoto(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// The record is gone, so the photo is off every screen even if the object delete fails; log it for cleanup.
-	if err := a.Objects.DeletePhoto(r.Context(), photo.ObjectKey); err != nil {
-		log.Printf("admin delete: photo %s removed from db but object %q could not be deleted: %v", photo.ID, photo.ObjectKey, err)
-	}
+	// The record is gone, so the photo is off every screen even if a file delete fails (that gets logged).
+	a.deleteStoredFiles(r.Context(), photo)
 
 	a.Hub.Broadcast(photo.EventID, EventPhotoDeleted, map[string]string{"id": photo.ID})
 	writeJSON(w, http.StatusOK, map[string]any{"deleted": photo.ID})

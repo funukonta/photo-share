@@ -17,9 +17,8 @@ import (
 )
 
 const (
-	MaxUploadSizeBytes = 15 << 20 // 15 MB max upload size
-	MaxNicknameRunes   = 40
-	MaxCaptionRunes    = 100
+	MaxNicknameRunes = 40
+	MaxCaptionRunes  = 100
 )
 
 var allowedReactionEmojis = map[string]bool{
@@ -65,6 +64,7 @@ func (a *API) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/rooms/{room}/reactions", a.withRoom(a.handlePostReaction))
 	mux.HandleFunc("GET /api/rooms/{room}/events", a.withRoom(a.handleRoomEvents))
 	mux.HandleFunc("GET /api/photos/{id}/image", a.handleGetPhotoImage)
+	mux.HandleFunc("GET /api/photos/{id}/poster", a.handleGetPhotoPoster)
 	a.registerAdminRoutes(mux)
 }
 
@@ -200,10 +200,19 @@ func (a *API) handleUploadPhoto(w http.ResponseWriter, r *http.Request, ev stora
 
 	// Enforce maximum request body size
 	r.Body = http.MaxBytesReader(w, r.Body, MaxUploadSizeBytes)
-	if err := r.ParseMultipartForm(MaxUploadSizeBytes); err != nil {
-		writeError(w, http.StatusBadRequest, "Photo file is too large (max 15MB) or malformed multipart form")
+	if err := r.ParseMultipartForm(multipartMemoryBytes); err != nil {
+		var tooBig *http.MaxBytesError
+		if errors.As(err, &tooBig) {
+			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{
+				"error": "That file is too large. Photos can be up to 15 MB and videos up to 30 MB.",
+				"code":  "FILE_TOO_LARGE",
+			})
+			return
+		}
+		writeError(w, http.StatusBadRequest, "Malformed upload form")
 		return
 	}
+	defer func() { _ = r.MultipartForm.RemoveAll() }()
 
 	// Optional event code set by the host for this event
 	if requiredCode := strings.TrimSpace(ev.EventCode); requiredCode != "" {
@@ -270,7 +279,7 @@ func (a *API) handleUploadPhoto(w http.ResponseWriter, r *http.Request, ev stora
 		caption = truncateRunes(caption, MaxCaptionRunes)
 	}
 
-	// 4. Read and validate photo file
+	// 4. Validate the file: a photo (JPEG/PNG/WebP/GIF, 15 MB) or a video (MP4/MOV/WebM, 30 MB)
 	file, fileHeader, err := r.FormFile("photo")
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "Missing 'photo' file field")
@@ -278,20 +287,31 @@ func (a *API) handleUploadPhoto(w http.ResponseWriter, r *http.Request, ev stora
 	}
 	defer file.Close()
 
-	imgBytes, err := io.ReadAll(file)
+	if fileHeader.Size <= 0 {
+		writeError(w, http.StatusBadRequest, "Uploaded file is empty")
+		return
+	}
+	contentType, ext, err := sniffUpload(file, fileHeader.Filename)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, "Failed to read uploaded photo")
+		writeJSON(w, http.StatusBadRequest, map[string]string{
+			"error": "Unsupported file. Send a JPEG, PNG, WebP or GIF photo, or an MP4, MOV or WebM video.",
+			"code":  "UNSUPPORTED_MEDIA",
+		})
 		return
 	}
-	if len(imgBytes) == 0 {
-		writeError(w, http.StatusBadRequest, "Uploaded photo file is empty")
+	isVideo := storage.IsVideoType(contentType)
+	if !isVideo && fileHeader.Size > MaxImageSizeBytes {
+		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{
+			"error": "That photo is too large. Photos can be up to 15 MB.",
+			"code":  "FILE_TOO_LARGE",
+		})
 		return
 	}
-
-	detectedType := http.DetectContentType(imgBytes)
-	ext, ok := imageExtensionForMIME(detectedType, fileHeader.Filename)
-	if !ok {
-		writeError(w, http.StatusBadRequest, "Unsupported image format. Please upload a JPEG, PNG, WebP, or GIF image.")
+	if isVideo && fileHeader.Size > MaxVideoSizeBytes {
+		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{
+			"error": "That video is too large. Videos can be up to 30 MB.",
+			"code":  "FILE_TOO_LARGE",
+		})
 		return
 	}
 
@@ -299,16 +319,27 @@ func (a *API) handleUploadPhoto(w http.ResponseWriter, r *http.Request, ev stora
 	// Files are grouped per event so an event's photos can be found (or removed) together on disk.
 	objectKey := fmt.Sprintf("%s/%s%s", ev.ID, photoID, ext)
 
-	if err := a.Objects.UploadPhoto(r.Context(), objectKey, bytes.NewReader(imgBytes), int64(len(imgBytes)), detectedType); err != nil {
-		writeError(w, http.StatusInternalServerError, "Failed to store photo in object storage")
+	if err := a.Objects.UploadPhoto(r.Context(), objectKey, file, fileHeader.Size, contentType); err != nil {
+		writeError(w, http.StatusInternalServerError, "Failed to store the file")
 		return
+	}
+
+	posterKey := ""
+	if isVideo {
+		if data, posterType, posterExt := readPoster(r); data != nil {
+			key := fmt.Sprintf("%s/%s.poster%s", ev.ID, photoID, posterExt)
+			if err := a.Objects.UploadPhoto(r.Context(), key, bytes.NewReader(data), int64(len(data)), posterType); err == nil {
+				posterKey = key
+			}
+		}
 	}
 
 	photo, err := a.DB.InsertPhoto(storage.Photo{
 		ID:          photoID,
 		EventID:     ev.ID,
 		ObjectKey:   objectKey,
-		ContentType: detectedType,
+		ContentType: contentType,
+		PosterKey:   posterKey,
 		Nickname:    nickname,
 		Caption:     caption,
 		DeviceID:    deviceID,
@@ -316,7 +347,7 @@ func (a *API) handleUploadPhoto(w http.ResponseWriter, r *http.Request, ev stora
 		CreatedAt:   time.Now().UTC(),
 	})
 	if err != nil {
-		_ = a.Objects.DeletePhoto(r.Context(), objectKey)
+		a.deleteStoredFiles(r.Context(), storage.Photo{ID: photoID, ObjectKey: objectKey, PosterKey: posterKey})
 		writeError(w, http.StatusInternalServerError, "Failed to save photo metadata")
 		return
 	}
@@ -334,6 +365,16 @@ func (a *API) handleUploadPhoto(w http.ResponseWriter, r *http.Request, ev stora
 }
 
 func (a *API) handleGetPhotoImage(w http.ResponseWriter, r *http.Request) {
+	a.serveStoredFile(w, r, false)
+}
+
+func (a *API) handleGetPhotoPoster(w http.ResponseWriter, r *http.Request) {
+	a.serveStoredFile(w, r, true)
+}
+
+// serveStoredFile streams a photo, video, or video poster. http.ServeContent answers range requests,
+// which browsers need to seek in a video (and Safari needs before it plays one at all).
+func (a *API) serveStoredFile(w http.ResponseWriter, r *http.Request, poster bool) {
 	photoID := strings.TrimSpace(r.PathValue("id"))
 	if photoID == "" {
 		writeError(w, http.StatusBadRequest, "Missing photo ID")
@@ -350,20 +391,28 @@ func (a *API) handleGetPhotoImage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	reader, contentType, err := a.Objects.GetPhoto(r.Context(), photo.ObjectKey)
+	key, storedType := photo.ObjectKey, photo.ContentType
+	if poster {
+		if photo.PosterKey == "" {
+			writeError(w, http.StatusNotFound, "This photo has no poster")
+			return
+		}
+		key, storedType = photo.PosterKey, ""
+	}
+
+	reader, contentType, err := a.Objects.GetPhoto(r.Context(), key)
 	if err != nil {
-		writeError(w, http.StatusNotFound, "Photo image not found in storage")
+		writeError(w, http.StatusNotFound, "File not found in storage")
 		return
 	}
 	defer reader.Close()
 
-	if photo.ContentType != "" {
-		contentType = photo.ContentType
+	if storedType != "" {
+		contentType = storedType
 	}
-	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("Content-Type", servedContentType(contentType))
 	w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
-	w.WriteHeader(http.StatusOK)
-	_, _ = io.Copy(w, reader)
+	http.ServeContent(w, r, "", photo.CreatedAt, reader)
 }
 
 type reactionRequest struct {

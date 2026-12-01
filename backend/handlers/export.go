@@ -20,6 +20,7 @@ import (
 type AlbumPhoto struct {
 	Index     int       `json:"index"`
 	File      string    `json:"file"`
+	Type      string    `json:"type"` // "image" or "video"
 	ID        string    `json:"id"`
 	Nickname  string    `json:"nickname"`
 	Caption   string    `json:"caption"`
@@ -89,6 +90,7 @@ func (a *API) handleAdminExport(w http.ResponseWriter, r *http.Request, ev stora
 		manifest.Photos = append(manifest.Photos, AlbumPhoto{
 			Index:     index,
 			File:      file,
+			Type:      p.MediaType,
 			ID:        p.ID,
 			Nickname:  p.Nickname,
 			Caption:   p.Caption,
@@ -113,7 +115,7 @@ func copyPhotoIntoZip(r *http.Request, objects storage.PhotoObjectStore, zw *zip
 	}
 	defer reader.Close()
 
-	// Photos are already compressed JPEG/PNG/WebP, so store them as-is instead of deflating again.
+	// Photos and videos are already compressed, so store them as-is instead of deflating again.
 	header := &zip.FileHeader{Name: file, Method: zip.Store, Modified: p.CreatedAt}
 	dst, err := zw.CreateHeader(header)
 	if err != nil {
@@ -152,6 +154,12 @@ func photoExt(p storage.Photo) string {
 		return ".webp"
 	case "image/gif":
 		return ".gif"
+	case "video/mp4":
+		return ".mp4"
+	case "video/quicktime":
+		return ".mov"
+	case "video/webm":
+		return ".webm"
 	}
 	return ".jpg"
 }
@@ -227,7 +235,7 @@ var albumTemplate = template.Must(template.New("album").Funcs(template.FuncMap{
   }
   figure a { display: block; border-radius: 2px; }
   figure a:focus-visible { outline: 3px solid #fbbf24; outline-offset: 3px; }
-  img { display: block; width: 100%; aspect-ratio: 1 / 1; height: auto; object-fit: cover; object-position: 50% 35%; background: #2a2622; }
+  img, video { display: block; width: 100%; aspect-ratio: 1 / 1; height: auto; object-fit: cover; object-position: 50% 35%; background: #2a2622; }
   figcaption { padding: .7rem .2rem .9rem; }
   .cap { margin: 0 0 .5rem; font-family: "Caveat", "Bradley Hand", "Segoe Print", "Comic Sans MS", cursive; font-size: 1.35rem; line-height: 1.1; color: #292524; overflow-wrap: anywhere; }
   .who { margin: 0; display: flex; justify-content: space-between; gap: .5rem; font-size: .8rem; color: #57534e; }
@@ -248,7 +256,8 @@ var albumTemplate = template.Must(template.New("album").Funcs(template.FuncMap{
 <main>
 {{range $i, $p := .Photos}}
   <figure style="--tilt: {{tilt $i}}deg">
-    <a href="{{$p.File}}"><img src="{{$p.File}}" alt="{{if $p.Caption}}{{$p.Caption}}, shared by {{$p.Nickname}}{{else}}Photo shared by {{$p.Nickname}}{{end}}" width="600" height="600" loading="lazy"></a>
+    {{if eq $p.Type "video"}}<video src="{{$p.File}}" controls playsinline preload="metadata" aria-label="{{if $p.Caption}}{{$p.Caption}}, shared by {{$p.Nickname}}{{else}}Video shared by {{$p.Nickname}}{{end}}"></video>
+    {{else}}<a href="{{$p.File}}"><img src="{{$p.File}}" alt="{{if $p.Caption}}{{$p.Caption}}, shared by {{$p.Nickname}}{{else}}Photo shared by {{$p.Nickname}}{{end}}" width="600" height="600" loading="lazy"></a>{{end}}
     <figcaption>
       {{if $p.Caption}}<p class="cap">{{$p.Caption}}</p>{{end}}
       <p class="who"><b>@{{$p.Nickname}}</b><time datetime="{{iso $p.CreatedAt}}">{{stamp $p.CreatedAt}}</time></p>

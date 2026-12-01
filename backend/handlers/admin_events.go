@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"log"
 	"net/http"
 	"strings"
 	"unicode/utf8"
@@ -164,9 +163,7 @@ func (a *API) handleAdminDeleteEvent(w http.ResponseWriter, r *http.Request, ev 
 		return
 	}
 	for _, p := range photos {
-		if err := a.Objects.DeletePhoto(r.Context(), p.ObjectKey); err != nil {
-			log.Printf("delete event %s: photo file %q could not be deleted: %v", ev.ID, p.ObjectKey, err)
-		}
+		a.deleteStoredFiles(r.Context(), p)
 	}
 	a.Hub.Broadcast(ev.ID, EventRoomDeleted, map[string]string{"room": ev.ID})
 	writeJSON(w, http.StatusOK, map[string]any{"deleted": ev.ID, "photosDeleted": len(photos)})

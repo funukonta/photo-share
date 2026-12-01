@@ -94,7 +94,7 @@ func (s *FSObjectStore) UploadPhoto(_ context.Context, objectKey string, reader 
 
 // GetPhoto opens the stored file. The content type is guessed from the extension;
 // the API prefers the type recorded in SQLite at upload time.
-func (s *FSObjectStore) GetPhoto(_ context.Context, objectKey string) (io.ReadCloser, string, error) {
+func (s *FSObjectStore) GetPhoto(_ context.Context, objectKey string) (io.ReadSeekCloser, string, error) {
 	p, err := s.pathFor(objectKey)
 	if err != nil {
 		return nil, "", err
