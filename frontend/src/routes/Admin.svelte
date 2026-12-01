@@ -17,6 +17,7 @@
   } from '../lib/api';
   import { connectSSE, type SSEClient } from '../lib/sse';
   import { relativeTime } from '../lib/wall';
+  import Media from '../components/Media.svelte';
   import { useHostSession } from '../components/HostGate.svelte';
   import {
     ArrowLeft,
@@ -588,14 +589,7 @@
               {@const wasReset = photo.deviceId?.startsWith('reset:')}
               <li class="rounded-xl border border-white/10 bg-stone-900/70 overflow-hidden flex flex-col">
                 <div class="relative aspect-square bg-stone-800">
-                  <img
-                    src={photo.imageUrl}
-                    alt={photo.caption ? `${photo.caption}, shared by ${photo.nickname}` : `Photo shared by ${photo.nickname}`}
-                    width="400"
-                    height="400"
-                    loading="lazy"
-                    class="w-full h-full object-cover {photo.hidden ? 'opacity-40 grayscale' : ''}"
-                  />
+                  <Media {photo} mode="controls" class={photo.hidden ? 'opacity-40 grayscale' : ''} />
                   {#if photo.hidden}
                     <span class="absolute top-2 left-2 rounded-md bg-stone-950/90 px-2 py-1 text-xs font-semibold text-amber-200">Hidden from the wall</span>
                   {/if}
@@ -656,7 +650,7 @@
       {#if confirmState}
         <div class="flex gap-4 items-start">
           {#if confirmState.photo}
-            <img src={confirmState.photo.imageUrl} alt="" width="72" height="72" class="w-18 h-18 rounded-md object-cover shrink-0" />
+            <div class="w-18 h-18 rounded-md overflow-hidden shrink-0"><Media photo={confirmState.photo} alt="" /></div>
           {/if}
           <div>
             <h2 id="confirm-title" class="font-display text-lg font-bold">{confirmState.title}</h2>

@@ -4,9 +4,9 @@
   import { crossfade, fade, scale } from 'svelte/transition';
   import { backOut, cubicOut } from 'svelte/easing';
   import { prefersReducedMotion } from 'svelte/motion';
-  import { Pause, Play, Maximize, Minimize, LoaderCircle, Camera } from 'lucide-svelte';
+  import { Pause, Play, Maximize, Minimize, LoaderCircle, Camera, Volume2, VolumeX } from 'lucide-svelte';
 
-  import { fetchConfig, fetchPhotos, isRoomNotFound, type Photo, type PublicConfigResponse } from '../lib/api';
+  import { fetchConfig, fetchPhotos, isRoomNotFound, isVideo, type Photo, type PublicConfigResponse } from '../lib/api';
   import { connectSSE } from '../lib/sse';
   import { buildUploadTarget, computeWallLayout, sortNewestFirst, tiltFor } from '../lib/wall';
   import Polaroid from '../components/Polaroid.svelte';
@@ -24,6 +24,9 @@
   const CONTROLS_HIDE_AFTER = 3000;
   const RETRY_AFTER = 5000;
   const BOARD_INSET = 28; // room for tilted corners and tape so nothing clips at the board edge
+  const MAX_VIDEO_HOLD = 30000; // a long video is cut off here so one guest can't hold the stage
+  const VIDEO_TAIL = 800; // short pause on the last frame before the card flies back
+  const SOUND_KEY = 'ps_wall_sound';
 
   type SpotKind = 'new' | 'memory' | 'host';
   interface SpotItem {
@@ -69,6 +72,8 @@
   let announcement = $state('');
   let pendingIds = $derived(new Set(queue.filter((q) => q.kind === 'new').map((q) => q.photo.id)));
   let holdTimer: ReturnType<typeof setTimeout> | null = null;
+  let baseHold = 0; // the hold `current` would get as a photo; videos stay at least this long
+  let soundOn = $state(readSoundSetting());
   let gapTimer: ReturnType<typeof setTimeout> | null = null;
   let lastActivityAt = Date.now();
   let recentIds: string[] = [];
@@ -133,7 +138,7 @@
     rememberRecent(next.photo.id);
 
     if (next.kind === 'new') {
-      announcement = `New photo from ${next.photo.nickname}${next.photo.caption ? `: ${next.photo.caption}` : ''}`;
+      announcement = `New ${isVideo(next.photo) ? 'video' : 'photo'} from ${next.photo.nickname}${next.photo.caption ? `: ${next.photo.caption}` : ''}`;
     }
 
     const hold =
@@ -144,7 +149,43 @@
           : rest.length >= 3
             ? HOLD_NEW_BACKLOG
             : HOLD_NEW;
-    holdTimer = setTimeout(finishSpotlight, hold);
+    baseHold = hold;
+    // A video holds the stage until its length is known (see onVideoDuration), up to the cap.
+    scheduleHold(isVideo(next.photo) ? MAX_VIDEO_HOLD : hold);
+  }
+
+  function scheduleHold(ms: number) {
+    if (holdTimer) clearTimeout(holdTimer);
+    holdTimer = setTimeout(finishSpotlight, ms);
+  }
+
+  // The spotlight video loops, so a short clip plays a few times during the normal hold
+  // and a longer one plays once through (up to MAX_VIDEO_HOLD).
+  function onVideoDuration(id: string, seconds: number) {
+    if (current?.photo.id !== id) return;
+    scheduleHold(Math.min(MAX_VIDEO_HOLD, Math.max(baseHold, seconds * 1000 + VIDEO_TAIL)));
+  }
+
+  function onVideoFailed(id: string) {
+    if (current?.photo.id !== id) return;
+    scheduleHold(baseHold);
+  }
+
+  function readSoundSetting(): boolean {
+    try {
+      return localStorage.getItem(SOUND_KEY) === 'on';
+    } catch {
+      return false;
+    }
+  }
+
+  function toggleSound() {
+    soundOn = !soundOn;
+    try {
+      localStorage.setItem(SOUND_KEY, soundOn ? 'on' : 'off');
+    } catch {
+      // Private mode: the setting just won't survive a reload.
+    }
   }
 
   function finishSpotlight() {
@@ -273,6 +314,9 @@
     } else if (key === 'p') {
       e.preventDefault();
       togglePause();
+    } else if (key === 'm') {
+      e.preventDefault();
+      toggleSound();
     }
   }
 
@@ -386,6 +430,15 @@
           <span>Pause highlights</span>
         {/if}
       </button>
+      <button type="button" class="btn" onclick={toggleSound} aria-pressed={soundOn} title="Video sound. Shortcut: M">
+        {#if soundOn}
+          <Volume2 class="w-4 h-4" aria-hidden="true" />
+          <span>Video sound on</span>
+        {:else}
+          <VolumeX class="w-4 h-4" aria-hidden="true" />
+          <span>Video sound off</span>
+        {/if}
+      </button>
       {#if fullscreenSupported && !isCompact}
         <button type="button" class="btn" onclick={toggleFullscreen} title="Shortcut: F">
           {#if isFullscreen}
@@ -477,6 +530,7 @@
   </div>
 
   {#if current && stageItem}
+    {@const spotId = stageItem.photo.id}
     <div class="backdrop" transition:fade={{ duration: reduced ? 0 : 400 }} aria-hidden="true"></div>
     {#if stageItem.kind === 'new' && !reduced}
       <div class="flash" aria-hidden="true"></div>
@@ -484,7 +538,17 @@
     <div class="stage" aria-hidden="true">
       <p class="stage-label font-display" transition:fade={{ duration: reduced ? 0 : 300 }}>{stageLabel}</p>
       <div class="stage-card" in:receive={crossfadeParams(stageItem.photo.id)} out:send={crossfadeParams(stageItem.photo.id)}>
-        <Polaroid photo={stageItem.photo} {now} developing={stageItem.kind === 'new'} tilt={-1.5} eager />
+        <Polaroid
+          photo={stageItem.photo}
+          {now}
+          developing={stageItem.kind === 'new'}
+          tilt={-1.5}
+          eager
+          play
+          muted={!soundOn}
+          onduration={(d) => onVideoDuration(spotId, d)}
+          onfailed={() => onVideoFailed(spotId)}
+        />
       </div>
       <p class="stage-queue" transition:fade={{ duration: reduced ? 0 : 300 }}>
         {#if waitingNew > 0}

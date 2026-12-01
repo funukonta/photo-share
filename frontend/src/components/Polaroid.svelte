@@ -1,6 +1,7 @@
 <script lang="ts">
   import type { Photo } from '../lib/api';
   import { relativeTime, tiltFor } from '../lib/wall';
+  import Media from './Media.svelte';
 
   interface Props {
     photo: Photo;
@@ -10,9 +11,26 @@
     /** Overrides the deterministic tilt (the spotlight card sits closer to level). */
     tilt?: number;
     eager?: boolean;
+    /** Play videos (the spotlight). Off on the grid, where videos show a still with a play badge. */
+    play?: boolean;
+    muted?: boolean;
+    onduration?: (seconds: number) => void;
+    onended?: () => void;
+    onfailed?: () => void;
   }
 
-  let { photo, now, developing = false, tilt, eager = false }: Props = $props();
+  let {
+    photo,
+    now,
+    developing = false,
+    tilt,
+    eager = false,
+    play = false,
+    muted = true,
+    onduration,
+    onended,
+    onfailed,
+  }: Props = $props();
 
   let angle = $derived(tilt ?? tiltFor(photo.id));
   let when = $derived(relativeTime(photo.createdAt, now));
@@ -22,14 +40,16 @@
 <figure class="pin polaroid-paper" style="--tilt: {angle}deg">
   <span class="tape" aria-hidden="true"></span>
   <div class="photo">
-    <img
-      src={photo.imageUrl}
-      alt={photo.caption ? `${photo.caption}, shared by ${photo.nickname}` : `Photo shared by ${photo.nickname}`}
-      width="600"
-      height="600"
-      loading={eager ? 'eager' : 'lazy'}
-      decoding="async"
-      class:develop={developing}
+    <Media
+      {photo}
+      mode={play ? 'play' : 'still'}
+      {muted}
+      loop={play}
+      {eager}
+      class={developing ? 'develop' : ''}
+      {onduration}
+      {onended}
+      {onfailed}
     />
   </div>
   <figcaption>
@@ -82,16 +102,7 @@
     border-radius: 0.4cqw;
   }
 
-  img {
-    display: block;
-    width: 100%;
-    height: 100%;
-    object-fit: cover;
-    /* Faces in portrait phone shots usually sit in the upper third. */
-    object-position: 50% 35%;
-  }
-
-  .develop {
+  .photo :global(.develop) {
     animation: developSlow 3.2s cubic-bezier(0.22, 1, 0.36, 1) both;
   }
 
@@ -156,7 +167,7 @@
   }
 
   @media (prefers-reduced-motion: reduce) {
-    .develop {
+    .photo :global(.develop) {
       animation: none;
     }
   }

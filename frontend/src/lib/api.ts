@@ -2,6 +2,10 @@ export interface Photo {
   id: string;
   eventId?: string;
   contentType: string;
+  /** "image" or "video". Older servers omit it; use isVideo() rather than reading it directly. */
+  mediaType?: 'image' | 'video';
+  /** Still frame for a video, when the phone sent one. */
+  posterUrl?: string;
   nickname: string;
   caption: string;
   deviceId?: string;
@@ -63,6 +67,10 @@ export class ApiError extends Error {
 }
 
 /** True when the error means "this room code does not exist" (unknown, mistyped, or deleted event). */
+export function isVideo(photo: Pick<Photo, 'mediaType' | 'contentType'>): boolean {
+  return photo.mediaType === 'video' || photo.contentType?.startsWith('video/');
+}
+
 export function isRoomNotFound(err: unknown): boolean {
   return err instanceof ApiError && err.status === 404 && err.code === 'ROOM_NOT_FOUND';
 }
@@ -218,9 +226,13 @@ export function roomEventsUrl(room: string): string {
 export interface UploadPhotoInput {
   file: File | Blob;
   filename?: string;
+  /** Still frame sent alongside a video so the wall has something to show before it plays. */
+  poster?: Blob | null;
   nickname: string;
   caption: string;
   eventCode?: string;
+  /** Called with 0..1 while the file is sent. */
+  onProgress?: (fraction: number) => void;
 }
 
 export async function uploadPhoto(room: string, input: UploadPhotoInput): Promise<UploadPhotoResponse> {
@@ -228,6 +240,9 @@ export async function uploadPhoto(room: string, input: UploadPhotoInput): Promis
   const filename = input.filename || (input.file instanceof File ? input.file.name : 'memory.jpg');
 
   formData.append('photo', input.file, filename);
+  if (input.poster) {
+    formData.append('poster', input.poster, 'poster.jpg');
+  }
   formData.append('nickname', input.nickname.trim());
   formData.append('caption', input.caption.trim());
 
@@ -236,14 +251,40 @@ export async function uploadPhoto(room: string, input: UploadPhotoInput): Promis
     formData.append('event_code', code);
   }
 
-  const res = await fetch(roomPath(room, '/photos'), {
-    method: 'POST',
-    credentials: 'include',
-    headers: buildHeaders(room, code ? { 'X-Event-Code': code } : undefined),
-    body: formData,
-  });
-
+  const headers = buildHeaders(room, code ? { 'X-Event-Code': code } : undefined) as Record<string, string>;
+  const res = await postWithProgress(roomPath(room, '/photos'), formData, headers, input.onProgress);
   return handleResponse<UploadPhotoResponse>(res);
+}
+
+/** fetch() cannot report upload progress, so large uploads (videos) go through XMLHttpRequest. */
+function postWithProgress(
+  url: string,
+  body: FormData,
+  headers: Record<string, string>,
+  onProgress?: (fraction: number) => void,
+): Promise<Response> {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', url);
+    xhr.withCredentials = true;
+    for (const [k, v] of Object.entries(headers)) xhr.setRequestHeader(k, v);
+    if (onProgress) {
+      xhr.upload.onprogress = (e) => {
+        if (e.lengthComputable && e.total > 0) onProgress(e.loaded / e.total);
+      };
+    }
+    xhr.onload = () => {
+      const resHeaders = new Headers();
+      for (const name of ['content-type', 'x-device-token']) {
+        const value = xhr.getResponseHeader(name);
+        if (value) resHeaders.set(name, value);
+      }
+      resolve(new Response(xhr.responseText, { status: xhr.status, headers: resHeaders }));
+    };
+    xhr.onerror = () => reject(new TypeError('Network error while uploading. Check your connection and try again.'));
+    xhr.ontimeout = () => reject(new TypeError('The upload timed out. Try again on a stronger connection.'));
+    xhr.send(body);
+  });
 }
 
 export async function sendReaction(room: string, emoji: string, nickname?: string): Promise<ReactionPayload> {

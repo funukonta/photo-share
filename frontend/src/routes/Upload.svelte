@@ -12,11 +12,14 @@
     setStoredEventCode,
     setStoredNickname,
     uploadPhoto,
+    isVideo,
     type MeResponse,
     type Photo,
     type PublicConfigResponse,
   } from '../lib/api';
   import { compressImageFile, formatBytes, type CompressionResult } from '../lib/compress';
+  import { formatDuration, isVideoFile, prepareVideoFile, VideoTooLargeError, type PreparedVideo } from '../lib/video';
+  import Media from '../components/Media.svelte';
   import { inPageCameraSupported } from '../lib/camera';
   import CameraCapture from '../components/CameraCapture.svelte';
   import { connectSSE, type SSEClient } from '../lib/sse';
@@ -35,6 +38,7 @@
     Clock,
     ArrowLeft,
     Pencil,
+    Video,
   } from 'lucide-svelte';
 
   const MAX_NICKNAME_LENGTH = 40;
@@ -79,14 +83,19 @@
   let nameError = $state('');
   let stepHeadingEl = $state<HTMLElement | null>(null);
   let cameraInputEl = $state<HTMLInputElement | null>(null);
+  let videoInputEl = $state<HTMLInputElement | null>(null);
 
   // Selected image & compression state
   let fileInputEl = $state<HTMLInputElement | null>(null);
   let isCompressing = $state(false);
   let compression = $state<CompressionResult | null>(null);
+  // Selected video (sent as-is; only a poster frame is made on the phone)
+  let video = $state<PreparedVideo | null>(null);
+  let hasMedia = $derived(Boolean(compression?.file || video?.file));
 
   // Upload & feedback state
   let isUploading = $state(false);
+  let uploadProgress = $state(0);
   let uploadError = $state('');
   let uploadSuccessToast = $state<{ visible: boolean; caption: string }>({
     visible: false,
@@ -130,7 +139,7 @@
     !isUploading &&
       !isCompressing &&
       !isQuotaFull &&
-      Boolean(compression?.file) &&
+      hasMedia &&
       Boolean(nickname.trim()) &&
       (!config.requiresEventCode || Boolean(eventCode.trim()))
   );
@@ -205,7 +214,7 @@
     nameError = '';
     nickname = clean;
     setStoredNickname(clean);
-    goTo(compression ? 'caption' : 'source');
+    goTo(hasMedia ? 'caption' : 'source');
   }
 
   function editNickname() {
@@ -228,6 +237,12 @@
     cameraInputEl?.click();
   }
 
+  function chooseVideo() {
+    if (isQuotaFull) return;
+    uploadError = '';
+    videoInputEl?.click();
+  }
+
   function chooseUpload() {
     if (isQuotaFull) return;
     uploadError = '';
@@ -239,13 +254,41 @@
     goTo('source');
   }
 
+  function releasePreviews() {
+    if (compression?.previewUrl) URL.revokeObjectURL(compression.previewUrl);
+    if (video?.previewUrl) URL.revokeObjectURL(video.previewUrl);
+    compression = null;
+    video = null;
+  }
+
+  async function processVideo(rawFile: File) {
+    uploadError = '';
+    releasePreviews();
+    if (rawFile.size > 30 * 1024 * 1024) {
+      uploadError = `That video is ${formatBytes(rawFile.size)}. Videos can be up to 30 MB: trim it or record a shorter clip.`;
+      goTo('source');
+      return;
+    }
+    isCompressing = true;
+    goTo('caption');
+    try {
+      video = await prepareVideoFile(rawFile);
+    } catch (err) {
+      uploadError =
+        err instanceof VideoTooLargeError
+          ? `That video is ${formatBytes(err.bytes)}. Videos can be up to 30 MB: trim it or record a shorter clip.`
+          : 'Could not read that video. Try another one.';
+      goTo('source');
+    } finally {
+      isCompressing = false;
+    }
+  }
+
   async function processPhoto(rawFile: File) {
+    if (isVideoFile(rawFile)) return processVideo(rawFile);
     uploadError = '';
     isCompressing = true;
-    if (compression?.previewUrl) {
-      URL.revokeObjectURL(compression.previewUrl);
-    }
-    compression = null;
+    releasePreviews();
     goTo('caption');
     try {
       compression = await compressImageFile(rawFile, { maxDimension: 1600, quality: 0.84 });
@@ -262,10 +305,7 @@
   }
 
   function clearSelectedPhoto() {
-    if (compression?.previewUrl) {
-      URL.revokeObjectURL(compression.previewUrl);
-    }
-    compression = null;
+    releasePreviews();
     uploadError = '';
     if (fileInputEl) {
       fileInputEl.value = '';
@@ -282,7 +322,8 @@
 
   async function handleSubmit(e: SubmitEvent) {
     e.preventDefault();
-    if (!compression?.file || isUploading || isQuotaFull) return;
+    const file = video?.file ?? compression?.file;
+    if (!file || isUploading || isQuotaFull) return;
 
     const cleanNickname = nickname.trim();
     if (!cleanNickname) {
@@ -297,6 +338,7 @@
     }
 
     isUploading = true;
+    uploadProgress = 0;
     uploadError = '';
     setStoredNickname(cleanNickname);
     if (eventCode.trim()) {
@@ -305,14 +347,16 @@
 
     try {
       const res = await uploadPhoto(room, {
-        file: compression.file,
-        filename: compression.file.name,
+        file,
+        filename: file.name,
+        poster: video?.poster,
+        onProgress: (f) => (uploadProgress = f),
         nickname: cleanNickname,
         caption: caption.trim(),
         eventCode: eventCode.trim(),
       });
 
-      const uploadedCaption = res.photo.caption || 'Sent to the Big Screen!';
+      const uploadedCaption = res.photo.caption || (isVideo(res.photo) ? 'Your video is on the Big Screen!' : 'Sent to the Big Screen!');
 
       // Update local state & quota immediately
       const existingFiltered = (me.photos || []).filter((p) => p.id !== res.photo.id);
@@ -421,9 +465,7 @@
 
   onDestroy(() => {
     sseClient?.close();
-    if (compression?.previewUrl) {
-      URL.revokeObjectURL(compression.previewUrl);
-    }
+    releasePreviews();
     if (toastTimer) {
       clearTimeout(toastTimer);
     }
@@ -634,7 +676,7 @@
       <input
         bind:this={fileInputEl}
         type="file"
-        accept="image/*"
+        accept="image/*,video/mp4,video/quicktime,video/webm"
         onchange={handleFileSelected}
         class="hidden"
         tabindex="-1"
@@ -644,6 +686,16 @@
         bind:this={cameraInputEl}
         type="file"
         accept="image/*"
+        capture="environment"
+        onchange={handleFileSelected}
+        class="hidden"
+        tabindex="-1"
+        aria-hidden="true"
+      />
+      <input
+        bind:this={videoInputEl}
+        type="file"
+        accept="video/*"
         capture="environment"
         onchange={handleFileSelected}
         class="hidden"
@@ -707,7 +759,7 @@
         {:else if step === 'source'}
           <div>
             <h2 id="step-heading" bind:this={stepHeadingEl} tabindex="-1" class="font-display text-xl font-bold text-[#faf6f0] focus:outline-none">
-              Add a photo
+              Add a photo or video
             </h2>
             <p class="mt-1 text-sm text-stone-300">
               Posting as <span class="font-semibold text-[#faf6f0]">@{nickname}</span>
@@ -726,8 +778,15 @@
             </button>
             <button type="button" onclick={chooseUpload} class="source-card">
               <ImagePlus class="w-8 h-8 text-amber-400" aria-hidden="true" />
-              <span class="font-display text-base font-bold text-[#faf6f0]">Upload a photo</span>
-              <span class="text-xs text-stone-300">Pick one from your gallery</span>
+              <span class="font-display text-base font-bold text-[#faf6f0]">Upload from gallery</span>
+              <span class="text-xs text-stone-300">A photo, or a video up to 30 MB</span>
+            </button>
+            <button type="button" onclick={chooseVideo} class="source-card source-card-row col-span-2">
+              <Video class="w-7 h-7 text-amber-400 shrink-0" aria-hidden="true" />
+              <span class="flex flex-col gap-0.5">
+                <span class="font-display text-base font-bold text-[#faf6f0]">Record a video</span>
+                <span class="text-xs text-stone-300">Keep it short: up to 30 MB, about 15 seconds</span>
+              </span>
             </button>
           </div>
 
@@ -751,19 +810,32 @@
               <h2 id="step-heading" bind:this={stepHeadingEl} tabindex="-1" class="font-display text-xl font-bold text-[#faf6f0] focus:outline-none">
                 Add a caption
               </h2>
-              <p class="mt-1 text-sm text-stone-300">Optional. It appears handwritten under your photo.</p>
+              <p class="mt-1 text-sm text-stone-300">Optional. It appears handwritten under your {video ? 'video' : 'photo'}.</p>
             </div>
 
             <!-- Live Polaroid preview -->
             <div class="polaroid-paper rounded-md p-3.5 pb-5 text-stone-900">
               <div class="relative aspect-square w-full overflow-hidden rounded-[3px] bg-stone-900">
-                {#if isCompressing || !compression}
+                {#if isCompressing || !hasMedia}
                   <div class="flex h-full w-full flex-col items-center justify-center gap-3 p-6 text-center text-stone-200" role="status">
                     <RefreshCw class="w-8 h-8 text-amber-400 animate-spin" aria-hidden="true" />
-                    <p class="font-display text-sm font-semibold">Developing your photo</p>
-                    <p class="text-xs text-stone-400">Shrinking it so it sends fast on venue Wi-Fi</p>
+                    <p class="font-display text-sm font-semibold">Developing your memory</p>
+                    <p class="text-xs text-stone-400">Getting it ready to send on venue Wi-Fi</p>
                   </div>
-                {:else}
+                {:else if video}
+                  <video
+                    src={video.previewUrl}
+                    autoplay
+                    muted
+                    loop
+                    playsinline
+                    aria-label={caption.trim() ? `Your video: ${caption.trim()}` : 'Your video, ready to send'}
+                    class="h-full w-full object-cover"
+                  ></video>
+                  <span class="absolute bottom-2 left-2 rounded-md bg-stone-950/85 px-2 py-1 text-[11px] text-stone-200">
+                    {[formatDuration(video.duration), formatBytes(video.bytes)].filter(Boolean).join(' · ')}
+                  </span>
+                {:else if compression}
                   <img
                     src={compression.previewUrl}
                     alt={caption.trim() ? `Your upload: ${caption.trim()}` : 'Your upload, ready to send'}
@@ -818,12 +890,12 @@
             <div class="grid grid-cols-[auto_1fr] gap-2">
               <button type="button" onclick={backToSource} disabled={isUploading} class="step-secondary">
                 <ArrowLeft class="w-4 h-4" aria-hidden="true" />
-                <span>Other photo</span>
+                <span>Pick another</span>
               </button>
               <button type="submit" disabled={!canSubmit} class="step-primary">
                 {#if isUploading}
                   <RefreshCw class="w-4 h-4 animate-spin" aria-hidden="true" />
-                  <span>Sending</span>
+                  <span>Sending{uploadProgress > 0 && uploadProgress < 1 ? ` ${Math.round(uploadProgress * 100)}%` : ''}</span>
                 {:else}
                   <Send class="w-4 h-4" aria-hidden="true" />
                   <span>Send to wall</span>
@@ -919,12 +991,7 @@
               class="polaroid-paper rounded-sm p-2.5 pb-4 text-left text-stone-900 transition hover:scale-[1.02] hover:rotate-0 focus:outline-none focus:ring-2 focus:ring-amber-400 cursor-pointer"
             >
               <div class="aspect-square w-full overflow-hidden rounded-[2px] bg-stone-200">
-                <img
-                  src={photo.imageUrl}
-                  alt={photo.caption || `Memory by ${photo.nickname}`}
-                  class="w-full h-full object-cover"
-                  loading="lazy"
-                />
+                <Media {photo} alt={photo.caption || `Memory by ${photo.nickname}`} />
               </div>
               <div class="mt-2.5 px-0.5">
                 {#if photo.caption}
@@ -970,11 +1037,7 @@
 
         <div class="polaroid-paper rounded-md p-4 pb-6 text-stone-900 shadow-2xl">
           <div class="aspect-square w-full overflow-hidden rounded-[2px] bg-stone-200">
-            <img
-              src={activeModalPhoto.imageUrl}
-              alt={activeModalPhoto.caption || activeModalPhoto.nickname}
-              class="w-full h-full object-cover"
-            />
+            <Media photo={activeModalPhoto} mode="controls" alt={activeModalPhoto.caption || activeModalPhoto.nickname} eager />
           </div>
           <div class="mt-4 px-1">
             {#if activeModalPhoto.caption}
@@ -1011,6 +1074,13 @@
       border-color 120ms ease,
       background-color 120ms ease,
       transform 80ms ease;
+  }
+
+  .source-card-row {
+    flex-direction: row;
+    align-items: center;
+    gap: 0.875rem;
+    min-height: 4.5rem;
   }
 
   .source-card:hover {
