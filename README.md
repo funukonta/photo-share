@@ -5,7 +5,7 @@
 # photo-share
 
 **A live Polaroid photo wall for events.**<br/>
-Guests scan a QR code, snap or pick a photo, and it develops on the big screen a second later.
+Guests scan a QR code, snap a photo or record a short video, and it develops on the big screen a second later.
 
 ![Go](https://img.shields.io/badge/Go-1.27-00ADD8?logo=go&logoColor=white)
 ![Svelte](https://img.shields.io/badge/Svelte-5-FF3E00?logo=svelte&logoColor=white)
@@ -21,12 +21,13 @@ Guests scan a QR code, snap or pick a photo, and it develops on the big screen a
 
 1. The host opens `/admin`, creates an event, and gets a 6-character room code.
 2. The projector shows `/<room>/wall`: a corkboard of Polaroids with a QR code in the corner.
-3. Guests scan the QR, type a name once, take or pick a photo, add a caption, and send.
+3. Guests scan the QR, type a name once, take or pick a photo (or a video), add a caption, and send.
 4. The new photo dims the room, develops in the spotlight for a few seconds, then pins itself to the wall.
+   Videos play in the spotlight, then sit on the wall as a still with a play badge.
    Emoji reactions from phones float up the screen in real time.
 5. After the event, the host downloads the album as a ZIP with an offline gallery page inside.
 
-No accounts or app installs. Each phone gets up to 5 photos per event (the host can change the limit).
+No accounts or app installs. Each phone gets up to 5 photos or videos per event (the host can change the limit).
 
 <table>
   <tr>
@@ -57,26 +58,29 @@ No accounts or app installs. Each phone gets up to 5 photos per event (the host 
 **On the wall**
 - Polaroid cards with a fixed tilt per photo, handwritten captions, and nicknames
 - Spotlight reveal for every new upload, plus an idle highlight that brings back older photos
+- Videos play in the spotlight: short clips loop for a few seconds, longer ones play once (cut off at 30 s)
+- Video sound is off by default; turn it on from the wall controls
 - The grid resizes so every photo fits on screen without scrolling
 - QR code, room code, and a live photo count
-- Keyboard: <kbd>F</kbd> fullscreen, <kbd>P</kbd> pause highlights
+- Keyboard: <kbd>F</kbd> fullscreen, <kbd>P</kbd> pause highlights, <kbd>M</kbd> video sound
 
 **On the phone**
 - Three steps: name, photo, caption. The name is remembered on the phone
-- In-page camera with front/back switch, or pick from the gallery
+- In-page camera with front/back switch, record a video, or pick from the gallery
 - Photos are resized and compressed in the browser before upload (about 1600 px, JPEG)
+- Videos (MP4, MOV, WebM) up to 30 MB are sent as-is with a poster frame made on the phone, and an upload progress bar
 - Emoji reactions that appear on the wall
 
 **For the host**
 - Any number of events, each with its own room code, wall, limits, and album
 - Live settings: title, subtitle, photos per person, optional event code, uploads open/closed
 - Spotlight, hide, or delete any photo; reset one phone's limit
-- Album ZIP: numbered photos, `memories.json`, and a self-contained `index.html` gallery
+- Album ZIP: numbered photos and videos, `memories.json`, and a self-contained `index.html` gallery
 
 **Under the hood**
 - One Go binary serves the API, the live event stream (SSE), and the built frontend
 - SQLite through `modernc.org/sqlite` (no CGO)
-- Photos on local disk or in MinIO
+- Photos and videos on local disk or in MinIO; videos are served with range requests so browsers can seek
 - Phone identity is an HMAC-signed token, with a per-network ceiling on top
 - Host login with a PIN, signed `HttpOnly` cookie, and lockout after repeated wrong PINs
 
@@ -142,7 +146,7 @@ Any proxy works. Two things to set:
 - **Real client IP.** Set `CLIENT_IP_HEADER` to the header your proxy overwrites with the client address
   (`X-Real-IP` for nginx, `CF-Connecting-IP` for Cloudflare). The first `X-Forwarded-For` entry is
   client-controlled, so it is not trusted for upload limits or the PIN lockout.
-- **Uploads and streaming.** Allow request bodies up to 15 MB and don't buffer the `/api/rooms/*/events` stream.
+- **Uploads and streaming.** Allow request bodies up to 33 MB (a 30 MB video plus its poster) and don't buffer the `/api/rooms/*/events` stream.
 
 <details>
 <summary>Caddy</summary>
@@ -162,7 +166,7 @@ photos.example.com {
 ```nginx
 server {
     server_name photos.example.com;
-    client_max_body_size 15m;
+    client_max_body_size 33m;
 
     location / {
         proxy_pass http://127.0.0.1:8080;
@@ -184,6 +188,9 @@ With either, set `CLIENT_IP_HEADER=X-Real-IP`. The host cookie is marked `Secure
 1. **Day before:** create the event, open the wall on the projector laptop, and scan the QR with two phones
    (venue Wi-Fi and mobile data). Upload, react, hide, delete, and download the ZIP. Then delete the test event and
    create the real one.
+   Send one video from an iPhone and one from an Android phone and check both play on the projector: iPhones record
+   HEVC by default, which needs a browser and laptop with HEVC support (Safari, or recent Chrome/Edge on most
+   machines).
 2. **Before doors open:** open `/<room>/wall` and press <kbd>F</kbd>.
 3. **During:** moderate from `/admin/<room>` on a phone or second laptop. Press <kbd>P</kbd> on the wall to pause
    highlights. Switch **Uploads open** off when the event ends; the wall stays up.
